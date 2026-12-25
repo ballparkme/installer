@@ -10,14 +10,31 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 echo "=================================================="
-echo "2. 更新软件源并安装 fail2ban, nftables 及其依赖..."
+echo "2. 清理历史日志与旧状态，防止部署时回溯自锁..."
+echo "=================================================="
+# 若重复运行脚本，先停掉已有 fail2ban 并清理旧的封禁/递增计数数据库
+if systemctl is-active --quiet fail2ban 2>/dev/null; then
+    systemctl stop fail2ban
+fi
+rm -f /var/lib/fail2ban/fail2ban.sqlite3
+
+# 刷盘、轮转并清空所有已归档的 systemd 日志
+journalctl --flush 2>/dev/null || true
+journalctl --rotate
+journalctl --vacuum-size=1K
+
+# 若系统同时存在 rsyslog 的 auth.log，一并清空
+[ -f /var/log/auth.log ] && : > /var/log/auth.log
+
+echo -e "\n=================================================="
+echo "3. 更新软件源并安装 fail2ban, nftables 及其依赖..."
 echo "=================================================="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y fail2ban nftables python3-systemd
 
 echo -e "\n=================================================="
-echo "3. 备份现有配置文件..."
+echo "4. 备份现有配置文件..."
 echo "=================================================="
 backup_file() {
     if [ -f "$1" ]; then
@@ -27,12 +44,11 @@ backup_file() {
     fi
 }
 
-# 执行备份
 backup_file "/etc/fail2ban/jail.local"
 backup_file "/etc/fail2ban/filter.d/sshd-malicious.conf"
 
 echo -e "\n=================================================="
-echo "4. 正在写入 jail 配置文件 (/etc/fail2ban/jail.local)..."
+echo "5. 正在写入 jail 配置文件 (/etc/fail2ban/jail.local)..."
 echo "=================================================="
 cat << 'EOF' > /etc/fail2ban/jail.local
 [sshd]
@@ -78,7 +94,7 @@ bantime.maxtime   = 64w
 EOF
 
 echo -e "\n=================================================="
-echo "5. 正在写入过滤器配置文件 (/etc/fail2ban/filter.d/sshd-malicious.conf)..."
+echo "6. 正在写入过滤器配置文件 (/etc/fail2ban/filter.d/sshd-malicious.conf)..."
 echo "=================================================="
 cat << 'EOF' > /etc/fail2ban/filter.d/sshd-malicious.conf
 [INCLUDES]
@@ -112,7 +128,7 @@ failregex =
 EOF
 
 echo -e "\n=================================================="
-echo "6. 检查动作文件与启动服务..."
+echo "7. 检查动作文件与启动服务..."
 echo "=================================================="
 if [ -f "/etc/fail2ban/action.d/nftables-allports.conf" ]; then
     echo "✓ /etc/fail2ban/action.d/nftables-allports.conf 存在。"
@@ -130,7 +146,7 @@ systemctl restart fail2ban
 systemctl enable --now fail2ban
 
 echo -e "\n=================================================="
-echo "7. 运行状态检查"
+echo "8. 运行状态检查"
 echo "=================================================="
 if systemctl is-active --quiet fail2ban; then
     echo -e "\033[0;32m✓ Fail2ban 运行正常\033[0m"
