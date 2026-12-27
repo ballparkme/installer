@@ -4,13 +4,14 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # ==========================================
-# 0. 基础变量、防并发锁与自动清理
+# 0. 基础变量、参数解析与自动清理
 # ==========================================
 REPO="XTLS/Xray-rules-dat"
 ASSET_DIR="/usr/local/share/xray"
 BIN_PATH="/usr/local/bin/xray"
 CONF_FILE="/usr/local/etc/xray/config.json"
-LOCK_FILE="/run/xray-geodata-updater.lock"
+# 与 xray.sh 共用同一把锁，避免核心更新与规则更新并发冲突
+LOCK_FILE="/run/xray-core-manager.lock"
 
 # 默认与官方 update-geodata 保持一致（Full + Expanded）
 # 如需轻量版可改为：GEOIP_FILE="geoip-lite.dat" / GEOSITE_FILE="geosite.dat"
@@ -18,7 +19,7 @@ GEOIP_FILE="${GEOIP_FILE:-geoip-full.dat}"
 GEOSITE_FILE="${GEOSITE_FILE:-geosite-expand.dat}"
 
 # 可选环境变量：
-#   GH_PROXY         - GitHub 反代前缀，例如 https://gh-proxy.com/
+#   GH_PROXY         - 仅允许 https:// 开头的 GitHub 反代前缀
 #   GITHUB_TOKEN     - 兜底调用 API 时使用
 #   GEODATA_VERSION  - 手动指定 Release Tag，跳过版本探测
 GH_PROXY="${GH_PROXY:-}"
@@ -32,19 +33,48 @@ for arg in "$@"; do
             MANUAL_RESTART=1
             ;;
         *)
-            echo "❌ 未知参数: $arg（仅支持 --manually-restart-later）"
+            echo "❌ 未知参数: $arg（支持: --manually-restart-later, --no-restart）"
             exit 1
             ;;
     esac
 done
 
-if [ -n "$GH_PROXY" ] && [[ "$GH_PROXY" != */ ]]; then
-    GH_PROXY="${GH_PROXY}/"
+validate_safe_name() {
+    local label="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[0-9A-Za-z._-]+$ ]] || [ "$val" = "." ] || [[ "$val" == *".."* ]]; then
+        echo "❌ 错误: 非法的 $label 值 '$val'。"
+        exit 1
+    fi
+}
+
+validate_safe_name "GEOIP_FILE" "$GEOIP_FILE"
+validate_safe_name "GEOSITE_FILE" "$GEOSITE_FILE"
+
+if [ -n "$GH_PROXY" ]; then
+    if [[ ! "$GH_PROXY" =~ ^https://[^[:space:]]+$ ]]; then
+        echo "❌ 错误: GH_PROXY 必须以 https:// 开头且不能包含空白字符。"
+        exit 1
+    fi
+    if [[ "$GH_PROXY" != */ ]]; then
+        GH_PROXY="${GH_PROXY}/"
+    fi
+    echo "⚠️ 提示: 已启用 GH_PROXY，规则文件与校验文件均经由该反代拉取，请确保其完全可信。"
 fi
 
+CURL_BASE=(--proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 10)
+
 TMP_DIR=""
+STAGING_FILES=()
 cleanup() {
     cd / 2>/dev/null || true
+    if [ "${#STAGING_FILES[@]}" -gt 0 ]; then
+        for f in "${STAGING_FILES[@]}"; do
+            if [ -n "$f" ] && [ -e "$f" ]; then
+                rm -f "$f"
+            fi
+        done
+    fi
     if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -52,7 +82,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP
 
 # ==========================================
-# 1. 权限、防重入与依赖检查
+# 1. 权限、防并发锁与目录属主校准
 # ==========================================
 if [ "$EUID" -ne 0 ]; then
     echo "❌ 错误: 此脚本需要 root 权限，请使用 sudo -E $0"
@@ -68,24 +98,31 @@ done
 
 if command -v flock >/dev/null 2>&1; then
     exec 9>"$LOCK_FILE"
-    if ! flock -n 9; then
-        echo "⚠️ 另一个 GeoData 更新任务正在运行，本次跳过。"
+    if ! flock -w 60 9; then
+        echo "⚠️ 另一个 Xray 核心或 GeoData 更新任务仍在运行（等待超时），本次跳过。"
         exit 0
     fi
 fi
 
-# 自动适配现有资产目录属主（兼容官方新旧版本的 xray / nobody / root）
-mkdir -p "$ASSET_DIR"
-if id -u xray >/dev/null 2>&1; then
-    OWNER_USER="xray"
+# 对齐加固版最小权限：存在 xray 组时保持 root:xray 只读权限
+if getent group xray >/dev/null 2>&1; then
+    OWNER_USER="root"
     OWNER_GROUP="xray"
+    DIR_MODE="0750"
+    FILE_MODE="0640"
 else
     OWNER_USER="root"
     OWNER_GROUP="root"
+    DIR_MODE="0755"
+    FILE_MODE="0644"
 fi
 
+mkdir -p "$ASSET_DIR"
+chown "$OWNER_USER:$OWNER_GROUP" "$ASSET_DIR"
+chmod "$DIR_MODE" "$ASSET_DIR"
+
 # ==========================================
-# 2. 无 API 限流获取最新 Release Tag
+# 2. 无 API 限流获取并校验最新 Release Tag
 # ==========================================
 get_latest_tag() {
     if [ -n "$GEODATA_VERSION" ]; then
@@ -95,8 +132,9 @@ get_latest_tag() {
 
     local location tag=""
 
-    location=$(curl -fsSI --retry 3 --retry-delay 2 --connect-timeout 10 \
-        -A "xray-geodata-updater/1.0" \
+    # 首选：HEAD 302 重定向提取 tag
+    location=$(curl -fsSI "${CURL_BASE[@]}" --max-time 30 \
+        -A "xray-geodata-updater/1.1" \
         "${GH_PROXY}https://github.com/$REPO/releases/latest" 2>/dev/null \
         | awk 'tolower($1) == "location:" {loc=$2} END {print loc}' | tr -d '\r\n' || true)
 
@@ -105,11 +143,12 @@ get_latest_tag() {
         tag="${tag%%\?*}"
     fi
 
+    # 兜底 1：跟随重定向读取最终 URL
     if [ -z "$tag" ]; then
         local effective_url
         effective_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
-            --retry 2 --retry-delay 2 --connect-timeout 10 \
-            -A "xray-geodata-updater/1.0" \
+            "${CURL_BASE[@]}" --max-time 30 \
+            -A "xray-geodata-updater/1.1" \
             "${GH_PROXY}https://github.com/$REPO/releases/latest" 2>/dev/null || true)
         if [[ "$effective_url" == *"/tag/"* ]]; then
             tag="${effective_url##*/tag/}"
@@ -117,12 +156,13 @@ get_latest_tag() {
         fi
     fi
 
+    # 兜底 2：调用 GitHub API（支持 GITHUB_TOKEN）
     if [ -z "$tag" ]; then
-        local api_headers=(-A "xray-geodata-updater/1.0")
+        local api_headers=(-A "xray-geodata-updater/1.1")
         if [ -n "$GITHUB_TOKEN" ]; then
             api_headers+=(-H "Authorization: Bearer $GITHUB_TOKEN")
         fi
-        tag=$(curl -fsSL --retry 2 --connect-timeout 10 \
+        tag=$(curl -fsSL "${CURL_BASE[@]}" --max-time 30 \
             "${api_headers[@]}" \
             "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
             | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' \
@@ -139,24 +179,33 @@ if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
     echo "❌ 错误: 无法获取 GeoData 最新版本号，请检查网络或配置 GH_PROXY。"
     exit 1
 fi
+validate_safe_name "Release Tag" "$LATEST_TAG"
 echo "📌 云端最新规则集版本: $LATEST_TAG"
 
+# ==========================================
+# 3. 准备临时暂存区、哈希预检与下载校验
+# ==========================================
 BASE_URL="${GH_PROXY}https://github.com/$REPO/releases/download/$LATEST_TAG"
 TMP_DIR=$(mktemp -d)
+STAGE_DIR="$TMP_DIR/stage"
+mkdir -p "$STAGE_DIR"
 cd "$TMP_DIR"
 
-UPDATED=0
+# 将现有资产目录中的 .dat 软链到暂存区（保留未变更文件及自定义 .dat 供预检读取）
+for existing_dat in "$ASSET_DIR"/*.dat; do
+    [ -e "$existing_dat" ] || continue
+    ln -s "$existing_dat" "$STAGE_DIR/$(basename "$existing_dat")"
+done
 
-# ==========================================
-# 3. 哈希预检、下载校验与备份替换函数
-# ==========================================
-update_dat() {
+UPDATED_FILES=()
+
+stage_dat() {
     local remote_name="$1"
     local local_name="$2"
     local target_path="$ASSET_DIR/$local_name"
     local sha_file="${remote_name}.sha256sum"
 
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+    curl -fsSL "${CURL_BASE[@]}" --max-time 30 \
         -o "$sha_file" "$BASE_URL/$sha_file"
 
     local expected_sha
@@ -178,55 +227,111 @@ update_dat() {
 
     echo "🚀 正在下载 $remote_name -> $local_name ..."
     if [ -t 1 ]; then
-        curl -fL# --retry 3 --retry-delay 2 --connect-timeout 15 \
-            -o "$remote_name" "$BASE_URL/$remote_name"
+        curl -fL# "${CURL_BASE[@]}" --max-time 300 \
+            -o "$TMP_DIR/$remote_name" "$BASE_URL/$remote_name"
     else
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
-            -o "$remote_name" "$BASE_URL/$remote_name"
+        curl -fsSL "${CURL_BASE[@]}" --max-time 300 \
+            -o "$TMP_DIR/$remote_name" "$BASE_URL/$remote_name"
     fi
 
     local actual_sha
-    actual_sha=$(sha256sum "$remote_name" | awk '{print tolower($1)}')
+    actual_sha=$(sha256sum "$TMP_DIR/$remote_name" | awk '{print tolower($1)}')
     if [ "$actual_sha" != "$expected_sha" ]; then
         echo "❌ 错误: $remote_name SHA256 校验失败！"
+        echo "   期望: $expected_sha"
+        echo "   实际: $actual_sha"
         exit 1
     fi
 
-    # 备份旧文件，供配置校验失败时自动回滚
-    if [ -f "$target_path" ]; then
-        cp -a "$target_path" "$TMP_DIR/${local_name}.bak"
-    fi
-
-    install -m 0644 -o "$OWNER_USER" -g "$OWNER_GROUP" "$remote_name" "$target_path"
-    echo "✅ $local_name 更新并校验成功。"
-    UPDATED=1
+    # 替换暂存区中的对应文件（尚未改动线上 $ASSET_DIR）
+    rm -f "$STAGE_DIR/$local_name"
+    mv -f "$TMP_DIR/$remote_name" "$STAGE_DIR/$local_name"
+    UPDATED_FILES+=("$local_name")
+    echo "✅ $local_name 已下载并通过 SHA256 校验（待预检落盘）。"
 }
 
-update_dat "$GEOIP_FILE" "geoip.dat"
-update_dat "$GEOSITE_FILE" "geosite.dat"
+stage_dat "$GEOIP_FILE" "geoip.dat"
+stage_dat "$GEOSITE_FILE" "geosite.dat"
 
-if [ "$UPDATED" -eq 0 ]; then
+if [ "${#UPDATED_FILES[@]}" -eq 0 ]; then
     echo "ℹ️ 所有 GeoData 均无变化，无需重启 Xray。"
     exit 0
 fi
 
 # ==========================================
-# 4. 校验配置并在失败时自动回滚，通过后重启服务
+# 4. 在临时目录中以服务运行用户降权预检配置
 # ==========================================
+run_config_test_unprivileged() {
+    local asset_path="$1"
+    local test_user test_group primary_group
+
+    test_user=$(systemctl show -p User --value xray.service 2>/dev/null || true)
+    test_group=$(systemctl show -p Group --value xray.service 2>/dev/null || true)
+
+    if [ -z "$test_user" ] || [ "$test_user" = "root" ]; then
+        if getent passwd xray >/dev/null 2>&1; then
+            test_user="xray"
+            test_group="xray"
+        else
+            echo "⚠️ 警告: 未检测到非 root 运行用户，为防止以 root 解析远端规则文件，已跳过预检。建议先运行 xray.sh --harden。"
+            return 0
+        fi
+    fi
+
+    if ! getent passwd "$test_user" >/dev/null 2>&1; then
+        echo "❌ 错误: 服务配置的用户 '$test_user' 不存在，无法执行降权预检。"
+        return 1
+    fi
+
+    primary_group=$(id -gn "$test_user")
+    if [ -z "$test_group" ]; then
+        test_group="$primary_group"
+    fi
+
+    # 仅授予目标用户组对临时暂存区及新下载 .dat 的只读访问权限
+    chown "root:${test_group}" "$TMP_DIR" "$STAGE_DIR"
+    chmod 0750 "$TMP_DIR" "$STAGE_DIR"
+    for name in "${UPDATED_FILES[@]}"; do
+        chown "root:${test_group}" "$STAGE_DIR/$name"
+        chmod 0640 "$STAGE_DIR/$name"
+    done
+
+    if command -v runuser >/dev/null 2>&1; then
+        if [ "$test_group" != "$primary_group" ]; then
+            runuser -u "$test_user" -g "$test_group" -- env XRAY_LOCATION_ASSET="$asset_path" "$BIN_PATH" run -test -config "$CONF_FILE"
+        else
+            runuser -u "$test_user" -- env XRAY_LOCATION_ASSET="$asset_path" "$BIN_PATH" run -test -config "$CONF_FILE"
+        fi
+    else
+        local q_asset q_bin q_conf
+        printf -v q_asset '%q' "$asset_path"
+        printf -v q_bin '%q' "$BIN_PATH"
+        printf -v q_conf '%q' "$CONF_FILE"
+        su -s /bin/sh "$test_user" -c "XRAY_LOCATION_ASSET=$q_asset $q_bin run -test -config $q_conf"
+    fi
+}
+
 if [ -x "$BIN_PATH" ] && [ -f "$CONF_FILE" ]; then
-    echo "🧪 正在验证新规则集与当前配置兼容性..."
-    if ! XRAY_LOCATION_ASSET="$ASSET_DIR" "$BIN_PATH" run -test -config "$CONF_FILE" >/dev/null 2>&1; then
-        echo "❌ 严重警告: 新 GeoData 导致 Xray 配置校验失败，正在自动回滚旧文件！"
-        for dat in geoip.dat geosite.dat; do
-            if [ -f "$TMP_DIR/${dat}.bak" ]; then
-                cp -a "$TMP_DIR/${dat}.bak" "$ASSET_DIR/$dat"
-            fi
-        done
-        XRAY_LOCATION_ASSET="$ASSET_DIR" "$BIN_PATH" run -test -config "$CONF_FILE" || true
+    echo "🧪 正在以服务运行用户降权预检新规则集..."
+    if ! test_output=$(run_config_test_unprivileged "$STAGE_DIR" 2>&1); then
+        echo "❌ 错误: 新 GeoData 无法通过 Xray 降权配置校验，已中止更新（线上文件未被修改）："
+        echo "$test_output"
         exit 1
     fi
-    echo "✅ 配置兼容性验证通过。"
+    echo "✅ 新规则集兼容性与权限预检通过。"
 fi
+
+# ==========================================
+# 5. 原子落盘并按需重启服务
+# ==========================================
+for local_name in "${UPDATED_FILES[@]}"; do
+    staging_target="${ASSET_DIR}/.${local_name}.new.$$"
+    STAGING_FILES+=("$staging_target")
+    install -m "$FILE_MODE" -o "$OWNER_USER" -g "$OWNER_GROUP" "$STAGE_DIR/$local_name" "$staging_target"
+    mv -f "$staging_target" "$ASSET_DIR/$local_name"
+done
+STAGING_FILES=()
+echo "✅ 新 GeoData 已按 ${OWNER_USER}:${OWNER_GROUP} (${FILE_MODE}) 原子落盘至 $ASSET_DIR。"
 
 if [ "$MANUAL_RESTART" -eq 1 ]; then
     echo "⏭️ 已启用 --manually-restart-later，跳过重启。"
