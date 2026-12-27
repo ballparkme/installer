@@ -125,12 +125,20 @@ deploy_rkhunter_tg() {
 
     # 5. 写入本地规则并初始化属性数据库
     echo -e "${CYAN}[4/6] 写入 RKHunter 本地配置 (${RKHUNTER_LOCAL}) 并更新属性库...${NC}"
-    cat << 'EOF' > "$RKHUNTER_LOCAL"
+cat << 'EOF' > "$RKHUNTER_LOCAL"
 UPDATE_MIRRORS=1
 MIRRORS_MODE=0
 WEB_CMD=""
 ALLOWHIDDENFILE=/etc/.updated
+ALLOW_SSH_ROOT_USER=no
 EOF
+
+# 若当前为 LXC 或已存在 02 创建的 PVE 忽略标记，自动加入白名单
+for pve_flag in /etc/.pve-ignore.hostname /etc/.pve-ignore.hosts; do
+    if [[ -e "$pve_flag" ]]; then
+        echo "ALLOWHIDDENFILE=${pve_flag}" >> "$RKHUNTER_LOCAL"
+    fi
+done
     rkhunter --propupd >/dev/null 2>&1 || true
 
     # 6. 创建 Telegram 转发脚本（HTML 转义 + URL 编码 + 超时 + Postfix 队列重试）
