@@ -1,4 +1,6 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
 
 # 检查是否以 root 权限运行
 if [ "$EUID" -ne 0 ]; then
@@ -26,19 +28,12 @@ else
     echo "⏭️ 系统未安装 rsyslog，无需清理。"
 fi
 
-# 默认必装的包列表（排除了 ufw, fail2ban 和 nftables）
-PACKAGES="nano curl iperf3 dos2unix zstd cron sudo logrotate wget iputils-ping unzip unattended-upgrades htop fastfetch needrestart"
+# ... 卸载 rsyslog 后 ...
+CORE_PACKAGES="nano curl iperf3 dos2unix zstd cron sudo logrotate wget iputils-ping unzip unattended-upgrades htop needrestart"
+apt-get install -y $CORE_PACKAGES
 
-echo ""
-echo "=================================================="
-echo "📦 开始安装软件包"
-echo "=================================================="
-echo "即将安装以下组件: "
-echo "$PACKAGES"
-echo "--------------------------------------------------"
-
-# 执行安装命令
-apt install -y $PACKAGES
+# 可选美化组件，在 Debian 12 等无源环境下失败不影响主流程
+apt-get install -y fastfetch || echo "⚠️ 当前软件源未找到 fastfetch，已跳过。"
 
 echo ""
 echo "🎉 所有清理与安装任务已完成！"
