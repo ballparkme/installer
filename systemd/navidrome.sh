@@ -1,5 +1,12 @@
 #!/bin/bash
 set -euo pipefail
+umask 022
+
+NAVI_BIN="/usr/local/bin/navidrome"
+NAVI_DATA_DIR="/var/lib/navidrome"
+NAVI_CONF_DIR="/etc/navidrome"
+NAVI_CONF_FILE="${NAVI_CONF_DIR}/navidrome.toml"
+NAVI_UNIT_FILE="/etc/systemd/system/navidrome.service"
 
 # 0. 检查是否以 root 权限运行
 if [ "$EUID" -ne 0 ]; then
@@ -8,7 +15,7 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # 检查必要依赖
-for cmd in curl tar install systemctl groupadd useradd; do
+for cmd in curl tar install systemctl groupadd useradd sha256sum; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "错误: 缺少必要命令 $cmd，请先安装后再运行。"
         exit 1
@@ -43,10 +50,26 @@ if [ -z "$LATEST_VERSION" ]; then
     exit 1
 fi
 
-# 3. 检查本地版本并判断是否需要更新
+# 3. 锁定绝对路径并降权检查本地版本
 IS_UPDATE=0
-if command -v navidrome >/dev/null 2>&1; then
-    CURRENT_VERSION=$(navidrome -v 2>/dev/null | awk '{print $1}' | sed 's/^v//' || true)
+if [ -x "$NAVI_BIN" ]; then
+    CHECK_USER=""
+    if id -u navidrome >/dev/null 2>&1; then
+        CHECK_USER="navidrome"
+    elif id -u nobody >/dev/null 2>&1; then
+        CHECK_USER="nobody"
+    else
+        echo "错误: 未找到可用的非特权用户（navidrome 或 nobody）用于安全检查本地版本。"
+        exit 1
+    fi
+
+    if command -v runuser >/dev/null 2>&1; then
+        RAW_VERSION=$(runuser -u "$CHECK_USER" -- "$NAVI_BIN" -v 2>/dev/null || true)
+    else
+        RAW_VERSION=$(su -s /bin/sh "$CHECK_USER" -c '/usr/local/bin/navidrome -v' 2>/dev/null || true)
+    fi
+
+    CURRENT_VERSION=$(printf '%s\n' "$RAW_VERSION" | awk '{print $1}' | sed 's/^v//' || true)
     if [ "$CURRENT_VERSION" = "$LATEST_VERSION" ]; then
         echo "当前已是最新版本 v${CURRENT_VERSION}，无需安装或更新，脚本退出。"
         exit 0
@@ -58,12 +81,13 @@ else
     echo "未检测到 Navidrome，准备全新安装 v${LATEST_VERSION}..."
 fi
 
-# 4. 在临时目录中下载并解压最新版本的 tar.gz 文件
+# 4. 在临时目录中下载、校验 SHA256 并解压二进制文件
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+BASE_URL="https://github.com/navidrome/navidrome/releases/download/v${LATEST_VERSION}"
 FILENAME="navidrome_${LATEST_VERSION}_linux_${NAVI_ARCH}.tar.gz"
-DOWNLOAD_URL="https://github.com/navidrome/navidrome/releases/download/v${LATEST_VERSION}/${FILENAME}"
+DOWNLOAD_URL="${BASE_URL}/${FILENAME}"
 
 echo "开始下载: $FILENAME"
 if ! curl -fL --connect-timeout 15 --retry 3 -o "${TMP_DIR}/${FILENAME}" "$DOWNLOAD_URL"; then
@@ -71,8 +95,35 @@ if ! curl -fL --connect-timeout 15 --retry 3 -o "${TMP_DIR}/${FILENAME}" "$DOWNL
     exit 1
 fi
 
+echo "正在下载 SHA256 校验文件..."
+CHECKSUM_DOWNLOADED=0
+for cs_name in "navidrome_checksums.txt" "checksums.txt" "navidrome_${LATEST_VERSION}_checksums.txt"; do
+    if curl -fsSL --connect-timeout 15 --retry 2 -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/${cs_name}"; then
+        CHECKSUM_DOWNLOADED=1
+        echo "已获取校验文件: ${cs_name}"
+        break
+    fi
+done
+
+if [ "$CHECKSUM_DOWNLOADED" -ne 1 ]; then
+    echo "错误: 无法获取 Release 校验文件，为确保安全已中止安装。"
+    exit 1
+fi
+
+EXPECTED_SHA256=$(awk -v f="$FILENAME" '$2 == f || $2 == ("*" f) || $2 == ("./" f) {print $1; exit}' "${TMP_DIR}/checksums.txt")
+if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "错误: 校验文件中未找到合法的 $FILENAME SHA256 记录，已中止安装。"
+    exit 1
+fi
+
+echo "正在校验文件完整性 (SHA256)..."
+if ! printf '%s  %s\n' "$EXPECTED_SHA256" "${TMP_DIR}/${FILENAME}" | sha256sum -c -; then
+    echo "错误: SHA256 校验失败，文件可能已损坏或被篡改，已中止安装。"
+    exit 1
+fi
+
 echo "正在解压二进制文件..."
-tar -xzf "${TMP_DIR}/${FILENAME}" -C "$TMP_DIR" navidrome
+tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${FILENAME}" -C "$TMP_DIR" navidrome
 
 # 5. 进入安装/配置模式
 
@@ -84,7 +135,8 @@ fi
 
 if ! id -u navidrome >/dev/null 2>&1; then
     echo "正在创建系统用户 navidrome..."
-    useradd -r -g navidrome -s /bin/false navidrome
+    NOLOGIN_SHELL=$(command -v nologin || echo "/bin/false")
+    useradd -r -g navidrome -d "$NAVI_DATA_DIR" -M -s "$NOLOGIN_SHELL" navidrome
 else
     echo "系统用户 navidrome 已存在，跳过创建。"
 fi
@@ -95,29 +147,30 @@ if [ "$IS_UPDATE" -eq 1 ]; then
     systemctl stop navidrome 2>/dev/null || true
 fi
 
-echo "正在安装二进制文件到 /usr/local/bin/navidrome..."
-install -m 755 "${TMP_DIR}/navidrome" /usr/local/bin/navidrome
+echo "正在安装二进制文件到 ${NAVI_BIN}..."
+install -m 755 -o root -g root "${TMP_DIR}/navidrome" "$NAVI_BIN"
 
-# 5.3 创建数据目录并设置属主
-echo "正在检查数据目录 /var/lib/navidrome..."
-install -d -o navidrome -g navidrome /var/lib/navidrome
+# 5.3 创建数据目录并收紧权限 (仅 navidrome 自身可访问)
+echo "正在检查数据目录 ${NAVI_DATA_DIR}..."
+install -d -m 700 -o navidrome -g navidrome "$NAVI_DATA_DIR"
 
-# 5.4 创建/检查配置文件 (防覆盖机制)
+# 5.4 创建/加固配置目录及配置文件 (root 可写，navidrome 只读，保留已有内容)
 echo "正在检查配置文件..."
-mkdir -p /etc/navidrome
-if [ ! -f /etc/navidrome/navidrome.toml ]; then
+install -d -m 750 -o root -g navidrome "$NAVI_CONF_DIR"
+if [ ! -f "$NAVI_CONF_FILE" ]; then
     echo "正在创建基础配置文件..."
-    touch /etc/navidrome/navidrome.toml
-    chown -R navidrome:navidrome /etc/navidrome
+    install -m 640 -o root -g navidrome /dev/null "$NAVI_CONF_FILE"
 else
-    echo "配置文件 /etc/navidrome/navidrome.toml 已存在，跳过修改以保留自定义配置。"
+    echo "配置文件 ${NAVI_CONF_FILE} 已存在，保留内容并收紧属主与权限 (640 root:navidrome)..."
+    chown root:navidrome "$NAVI_CONF_FILE"
+    chmod 640 "$NAVI_CONF_FILE"
 fi
 
-# 5.5 写入 systemd 服务文件 (防覆盖机制)
+# 5.5 写入加固版 systemd 服务文件 (防覆盖机制)
 echo "正在检查 systemd 服务文件..."
-if [ ! -f /etc/systemd/system/navidrome.service ]; then
+if [ ! -f "$NAVI_UNIT_FILE" ]; then
     echo "正在创建 systemd 服务文件..."
-    cat << 'EOF' > /etc/systemd/system/navidrome.service
+    cat << 'EOF' > "$NAVI_UNIT_FILE"
 [Unit]
 Description=Navidrome Music Server and Streamer compatible with Subsonic/Airsonic
 After=remote-fs.target network.target
@@ -135,39 +188,52 @@ WorkingDirectory=/var/lib/navidrome
 TimeoutStopSec=20
 KillMode=process
 Restart=on-failure
+UMask=0077
 
-# See https://www.freedesktop.org/software/systemd/man/systemd.exec.html
-DevicePolicy=closed
-NoNewPrivileges=yes
+# 文件系统隔离
+# 若在 navidrome.toml 中指定了外部 CacheFolder 或 Backup.Path，需一并加入 ReadWritePaths
+ProtectSystem=strict
+ReadWritePaths=/var/lib/navidrome
+# 若音乐库位于 /home 下，请将下行改为 ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
+# 若需使用本地声卡 Jukebox 功能，请注释下行
+PrivateDevices=yes
+DevicePolicy=closed
+
+# 权限与内核隔离
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+# 若通过附加组访问音乐目录或处于受限容器中，出现权限错误可改为 no
 PrivateUsers=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+# ProtectProc 与 ProcSubset 需要 systemd 247+
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
-SystemCallFilter=~@clock @debug @module @mount @obsolete @reboot @setuid @swap
-ReadWritePaths=/var/lib/navidrome
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# 若个别自编译 FFmpeg 转码异常，可注释下行排查
+MemoryDenyWriteExecute=yes
 
-# You can uncomment the following line if you're not using the jukebox This
-# will prevent navidrome from accessing any real (physical) devices
-#PrivateDevices=yes
-
-# You can change the following line to `strict` instead of `full` if you don't
-# want navidrome to be able to write anything on your filesystem outside of
-# /var/lib/navidrome.
-ProtectSystem=full
-
-# You can uncomment the following line if you don't have any media in /home/*.
-# This will prevent navidrome from ever reading/writing anything there.
-#ProtectHome=true
-
-# You can customize some Navidrome config options by setting environment variables here. Ex:
+# 如需通过环境变量覆盖配置，可取消注释以下示例：
 #Environment=ND_BASEURL="/navidrome"
 EOF
+    chown root:root "$NAVI_UNIT_FILE"
+    chmod 644 "$NAVI_UNIT_FILE"
 else
-    echo "服务文件 /etc/systemd/system/navidrome.service 已存在，跳过修改以保留自定义配置。"
+    chmod 644 "$NAVI_UNIT_FILE"
+    echo "服务文件 ${NAVI_UNIT_FILE} 已存在，跳过覆盖（如需启用新版沙箱规则，请手动更新或删除旧 unit 后重跑）。"
 fi
 
 # 6. 重载 systemd 并启动服务
@@ -184,5 +250,6 @@ fi
 
 echo "====================================================="
 echo " Navidrome v${LATEST_VERSION} 安装/更新完毕！"
-echo " 服务状态可以使用以下命令查看: systemctl status navidrome"
+echo " 查看运行状态: systemctl status navidrome"
+echo " 查看安全评分: systemd-analyze security navidrome.service"
 echo "====================================================="
