@@ -7,6 +7,7 @@ REPO="zhboner/realm"
 BIN_PATH="/usr/local/bin/realm"
 CONF_DIR="/etc/realm"
 CONF_PATH="${CONF_DIR}/config.toml"
+CONF_PLACEHOLDER="替换为目标IP或域名:443"
 META_PATH="${CONF_DIR}/.realm-meta"
 SERVICE_PATH="/etc/systemd/system/realm.service"
 
@@ -24,6 +25,7 @@ FORCE_UPDATE=false
 TMP_DIR=""
 cleanup() {
     [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+    rm -f "${BIN_PATH}.new"
 }
 trap cleanup EXIT
 
@@ -95,12 +97,12 @@ get_latest_version() {
     local base_url="${GH_PROXY}https://github.com/${REPO}/releases/latest"
     local loc eff_url ver
 
-    loc="$(curl -fsSI --connect-timeout 10 --max-time 20 "$base_url" 2>/dev/null \
+    loc="$(curl -fsSI --retry 3 --connect-timeout 10 --max-time 20 "$base_url" 2>/dev/null \
         | awk 'tolower($1) == "location:" && $2 ~ /\/tag\// { sub(/.*\/tag\//, "", $2); print $2; exit }' \
         | tr -d '\r\n' || true)"
 
     if [[ -z "$loc" ]]; then
-        eff_url="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "$base_url" 2>/dev/null || true)"
+        eff_url="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "$base_url" 2>/dev/null || true)"
         if [[ "$eff_url" == *"/tag/"* ]]; then
             loc="${eff_url##*/tag/}"
         fi
@@ -128,7 +130,7 @@ get_local_version() {
 
 get_local_variant() {
     if [[ -f "$META_PATH" ]]; then
-        awk -F= '$1 == "VARIANT" { print $2; exit }' "$META_PATH" | tr -d '\r\n'
+        awk -F= '$1 == "VARIANT" { print $2; exit }' "$META_PATH" | tr -d '\r\n' || true
     else
         echo ""
     fi
@@ -154,7 +156,7 @@ build_candidate_assets() {
     fi
 
     local assets_html glibc_assets="" compatible_lines="" total_glibc_found=0
-    assets_html="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+    assets_html="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 \
         "${GH_PROXY}https://github.com/${REPO}/releases/expanded_assets/${latest}" 2>/dev/null || true)"
 
     if [[ -n "$assets_html" ]]; then
@@ -207,7 +209,7 @@ fetch_and_verify_bin() {
     curl -fSL --retry 3 --connect-timeout 15 --max-time 120 "$url" -o "${work_dir}/${asset}" || return 1
     tar -xzf "${work_dir}/${asset}" -C "$work_dir" || return 1
 
-    bin_file="$(find "$work_dir" -maxdepth 2 -type f \( -name "realm" -o -name "realm-slim" \) | head -n1)"
+    bin_file="$(find "$work_dir" -maxdepth 2 -type f \( -name "realm" -o -name "realm-slim" \) | head -n1 || true)"
     [[ -n "$bin_file" ]] || return 1
 
     chmod 0755 "$bin_file"
@@ -219,14 +221,14 @@ fetch_and_verify_bin() {
 ensure_config() {
     mkdir -p "$CONF_DIR"
     if [[ ! -f "$CONF_PATH" ]]; then
-        cat << 'EOF' > "$CONF_PATH"
+        cat << EOF > "$CONF_PATH"
 [network]
 no_tcp = false
 use_udp = true
 
 [[endpoints]]
 listen = "[::]:443"
-remote = "[::]:443"
+remote = "${CONF_PLACEHOLDER}"
 EOF
         chmod 600 "$CONF_PATH"
         log "已生成配置模板: ${CONF_PATH}（请填入目标地址后启动）"
@@ -286,6 +288,8 @@ main() {
     fi
 
     candidates_str="$(build_candidate_assets "$latest" "$VARIANT" "$gnu_triple" "$musl_triple" "$local_glibc")"
+    [[ -n "$candidates_str" ]] || die "未找到适配当前环境（架构=${gnu_triple}, LIBC=${LIBC}, glibc=${local_glibc:-无}）的候选包，建议改用 LIBC=musl 或 LIBC=auto 重试"
+
     TMP_DIR="$(mktemp -d)"
 
     while IFS= read -r cand; do
@@ -315,13 +319,15 @@ ASSET=${selected_asset}
 EOF
 
     if systemctl is-active --quiet realm; then
+        systemctl daemon-reload
         systemctl restart realm
         log "更新完成并已重启 realm 服务 (${latest}, ${selected_asset})"
-    elif ! grep -q "替换为B的IPv6地址" "$CONF_PATH"; then
+    elif ! grep -Fq "$CONF_PLACEHOLDER" "$CONF_PATH"; then
+        systemctl daemon-reload
         systemctl start realm
         log "安装完成并已启动 realm 服务 (${latest}, ${selected_asset})"
     else
-        log "安装完成 (${latest}, ${selected_asset})。请先编辑 ${CONF_PATH}，再执行: systemctl start realm"
+        log "安装完成 (${latest}, ${selected_asset})。请先编辑 ${CONF_PATH} 替换 ${CONF_PLACEHOLDER}，再执行: systemctl start realm"
     fi
 }
 
