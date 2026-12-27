@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-
-# ----------------------------------------
-# 启用严格模式 (Strict Mode)
-# ----------------------------------------
 set -euo pipefail
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 if [[ $EUID -ne 0 ]]; then
-   echo "❌ 错误: 请使用 root 权限运行此脚本。" >&2
-   exit 1
+    echo "错误: 请使用 root 权限运行此脚本。" >&2
+    exit 1
 fi
 
 # ========================================
@@ -22,47 +20,126 @@ FLAG_NOPASSWD=false
 FLAG_NO_HOME=false
 FLAG_FORCE=false
 
+TMP_DIR=""
+cleanup() {
+    [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
 usage() {
-    echo "========================================"
-    echo "          新用户初始化配置脚本          "
-    echo "========================================"
-    echo "用法: $0 [选项]"
-    echo "选项 (带参数即进入非交互模式):"
-    echo "  -u <username>   指定用户名 (非交互模式必填)"
-    echo "  -p <password>   设置系统密码 (⚠️ 警告: 密码明文传参可能被 ps 捕捉，建议通过交互模式或环境变量传递)"
-    echo "  -k <ssh_key>    设置 SSH 公钥字符串"
-    echo "  -a              将用户加入管理员组 (sudo/wheel)"
-    echo "  -n              为该用户配置免密 sudo (NOPASSWD)"
-    echo "  -M              不创建独立主目录 (仅创建 .ssh 所需结构)"
-    echo "  -f              强制模式 (覆盖而非追加 SSH 密钥)"
-    echo "  -h              显示此帮助信息"
-    exit 1
+    local code="${1:-1}"
+    cat << EOF
+========================================
+          新用户初始化配置脚本
+========================================
+用法: $0 [选项]
+选项 (带参数即进入非交互模式):
+  -u <username>   指定用户名 (非交互模式必填，禁止操作 root)
+  -p <password>   设置系统密码 (不建议明文传参，推荐通过环境变量 USER_PASSWORD 传递)
+  -k <ssh_key>    设置 SSH 公钥字符串 (也支持通过环境变量 USER_SSH_KEY 传递)
+  -a              将用户加入管理员组 (sudo/wheel)
+  -n              配置免密 sudo (NOPASSWD，自动隐含 -a)
+  -M              不创建独立主目录 (仅在配置 SSH 密钥时创建必要目录结构)
+  -f              强制覆盖而非追加 SSH 密钥
+  -h              显示此帮助信息
+
+示例 (环境变量安全传参):
+  USER_PASSWORD='YourStrongPassword' $0 -u deploy -a -k 'ssh-ed25519 AAAA...'
+EOF
+    exit "$code"
 }
 
-# 解析命令行参数
-while getopts "u:p:k:anMfh" opt; do
-    case $opt in
+while getopts ":u:p:k:anMfh" opt; do
+    case "$opt" in
         u) USERNAME="$OPTARG"; INTERACTIVE=false ;;
         p) SET_PASSWORD="$OPTARG"; INTERACTIVE=false ;;
         k) SSH_KEY_IN="$OPTARG"; INTERACTIVE=false ;;
         a) FLAG_ADMIN=true; INTERACTIVE=false ;;
-        n) FLAG_NOPASSWD=true; INTERACTIVE=false ;;
+        n) FLAG_NOPASSWD=true; FLAG_ADMIN=true; INTERACTIVE=false ;;
         M) FLAG_NO_HOME=true; INTERACTIVE=false ;;
         f) FLAG_FORCE=true; INTERACTIVE=false ;;
-        h) usage ;;
-        *) usage ;;
+        h) usage 0 ;;
+        :) echo "错误: 选项 -$OPTARG 需要参数。" >&2; usage 1 ;;
+        \?) echo "错误: 未知选项 -$OPTARG。" >&2; usage 1 ;;
     esac
 done
 
-if [[ "$INTERACTIVE" == "false" && -z "$USERNAME" ]]; then
-    echo "❌ 非交互模式下必须通过 -u 指定用户名！" >&2
+# 校验必要基础命令
+for cmd in useradd usermod chpasswd awk id chmod chown; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "错误: 缺少必要系统命令 $cmd。" >&2
+        exit 1
+    fi
+done
+
+# 非交互模式下回退读取环境变量（避免密码出现在 ps 命令列表中）
+if [[ "$INTERACTIVE" == "false" ]]; then
+    [[ -z "$SET_PASSWORD" && -n "${USER_PASSWORD:-}" ]] && SET_PASSWORD="$USER_PASSWORD"
+    [[ -z "$SSH_KEY_IN" && -n "${USER_SSH_KEY:-}" ]] && SSH_KEY_IN="$USER_SSH_KEY"
+    if [[ -z "$USERNAME" ]]; then
+        echo "错误: 非交互模式下必须通过 -u 指定用户名！" >&2
+        exit 1
+    fi
+elif [[ ! -t 0 ]]; then
+    echo "错误: 当前为非交互终端，请使用命令行参数运行（-h 查看用法）。" >&2
     exit 1
 fi
 
 # ========================================
-# 状态追踪变量 (基于实际落地状态)
+# 公共校验辅助函数
+# ========================================
+validate_username() {
+    local u="$1"
+    if [[ "$u" == "root" ]]; then
+        echo "错误: 禁止通过本脚本修改 root 账户。" >&2
+        return 1
+    fi
+    if [[ ! "$u" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        echo "错误: 用户名 '$u' 不合法（限 1-32 位，须以小写字母或下划线开头，仅含小写字母/数字/下划线/连字符）。" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 检查用户当前在 /etc/shadow 中是否拥有可用密码（兼容 Debian/RHEL/Alpine）
+user_has_password() {
+    local hash
+    hash="$(awk -F: -v u="$1" '$1 == u {print $2; exit}' /etc/shadow 2>/dev/null || true)"
+    [[ -n "$hash" && "$hash" != \!* && "$hash" != \** ]]
+}
+
+# 规范化并校验单行 SSH 公钥
+normalize_ssh_key() {
+    local raw="$1"
+    # 去除回车符及首尾空白
+    raw="$(printf '%s' "$raw" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    printf '%s' "$raw"
+}
+
+validate_ssh_key() {
+    local key="$1"
+    # 拒绝多行注入
+    if [[ "$key" == *$'\n'* ]]; then
+        return 1
+    fi
+    # 前缀格式校验
+    if [[ ! "$key" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+([[:space:]].*)?$ ]]; then
+        return 1
+    fi
+    # 若系统存在 ssh-keygen，做真实密钥结构验证
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        [[ -n "$TMP_DIR" ]] || TMP_DIR="$(mktemp -d)"
+        printf '%s\n' "$key" > "${TMP_DIR}/check.pub"
+        ssh-keygen -lf "${TMP_DIR}/check.pub" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# ========================================
+# 状态追踪变量
 # ========================================
 USER_EXISTS=false
+HOME_CREATED_BY_SCRIPT=false
 STATUS_PASSWORD="未设置"
 STATUS_HOME="未知"
 STATUS_ADMIN="否"
@@ -76,203 +153,232 @@ if [[ "$INTERACTIVE" == "true" ]]; then
     echo "========================================"
     echo "          新用户初始化配置脚本          "
     echo "========================================"
-    
-    # 采集用户名
+
     while true; do
-        read -p "请输入要操作的用户名 [默认: workforce]: " INPUT_USER
-        USERNAME=${INPUT_USER:-workforce}
-        if [[ ! "$USERNAME" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-            echo "⚠️ 错误: 用户名不合法。请使用小写字母、数字或下划线。"
-            continue
+        read -r -p "请输入要操作的用户名 [默认: workforce]: " INPUT_USER
+        USERNAME="${INPUT_USER:-workforce}"
+        if validate_username "$USERNAME"; then
+            break
         fi
-        break
     done
 
-    # 检查用户是否存在，动态调整询问逻辑
-    if id "$USERNAME" &>/dev/null; then
-        echo "ℹ️ 提示: 用户 '$USERNAME' 已存在。后续操作将作为 [更新] 执行。"
+    if id "$USERNAME" >/dev/null 2>&1; then
+        echo "提示: 用户 '$USERNAME' 已存在，后续操作将作为 [更新] 执行。"
         USER_EXISTS=true
         STATUS_PASSWORD="原有状态 (未修改)"
     fi
 
-    # 采集密码
     echo "----------------------------------------"
     if [[ "$USER_EXISTS" == "true" ]]; then
-        echo "👉 该用户已存在，若要重置密码请输入，否则直接回车跳过:"
+        echo "该用户已存在，若要重置密码请输入，否则直接回车跳过:"
     else
-        echo "👉 请为 '$USERNAME' 设置密码 (直接按回车可跳过):"
+        echo "请为 '$USERNAME' 设置密码 (直接按回车可跳过):"
     fi
 
     while true; do
-        read -s -p "密码: " PASS1
+        read -r -s -p "密码: " PASS1
         echo
         if [[ -z "$PASS1" ]]; then
-            # 只有新用户跳过密码时才需要二次确认防呆
             if [[ "$USER_EXISTS" == "false" ]]; then
-                read -s -p "⚠️ 密码为空！【再次按回车】确认跳过 (输入任意字符取消): " PASS2
+                read -r -s -p "密码为空！【再次按回车】确认跳过 (输入任意字符重新输入): " PASS2
                 echo
                 if [[ -z "$PASS2" ]]; then
-                    echo "ℹ️ 确认跳过。用户将无初始密码。"
+                    echo "确认跳过，用户将无初始密码。"
                     STATUS_PASSWORD="无密码"
                     break
-                else
-                    continue
                 fi
             else
                 break
             fi
         else
-            read -s -p "请再次输入密码以确认: " PASS2
+            read -r -s -p "请再次输入密码以确认: " PASS2
             echo
             if [[ "$PASS1" == "$PASS2" ]]; then
                 SET_PASSWORD="$PASS1"
                 break
             else
-                echo "❌ 两次密码不一致，请重试。"
+                echo "两次密码不一致，请重试。"
             fi
         fi
     done
 
-    # 若为新用户，采集家目录需求
     if [[ "$USER_EXISTS" == "false" ]]; then
         echo "----------------------------------------"
-        read -p "是否为 '$USERNAME' 创建独立主目录？[Y/n 默认: Y]: " PROMPT_HOME
+        read -r -p "是否为 '$USERNAME' 创建独立主目录？[Y/n 默认: Y]: " PROMPT_HOME
         if [[ ! "${PROMPT_HOME:-Y}" =~ ^[Yy]$ ]]; then
             FLAG_NO_HOME=true
         fi
     fi
 
-    # 采集提权需求
     echo "----------------------------------------"
-    read -p "是否将 '$USERNAME' 加入管理员组 (sudo/wheel)？[Y/n 默认: Y]: " PROMPT_ADMIN
+    read -r -p "是否将 '$USERNAME' 加入管理员组 (sudo/wheel)？[Y/n 默认: Y]: " PROMPT_ADMIN
     if [[ "${PROMPT_ADMIN:-Y}" =~ ^[Yy]$ ]]; then
         FLAG_ADMIN=true
-        read -p "是否配置免密 sudo (NOPASSWD)？[y/N 默认: N]: " PROMPT_NOPASSWD
+        read -r -p "是否配置免密 sudo (NOPASSWD)？[y/N 默认: N]: " PROMPT_NOPASSWD
         if [[ "${PROMPT_NOPASSWD:-N}" =~ ^[Yy]$ ]]; then
             FLAG_NOPASSWD=true
         fi
     fi
 
-    # 采集 SSH 密钥
     echo "----------------------------------------"
     while true; do
-        echo "请输入 '$USERNAME' 的 SSH 公钥 (支持粘贴并回车，输入 'skip' 跳过):"
-        read -r SSH_KEY_IN
-        if [[ "$SSH_KEY_IN" == "skip" || -z "$SSH_KEY_IN" ]]; then
+        echo "请输入 '$USERNAME' 的 SSH 公钥 (粘贴后回车，直接回车或输入 'skip' 跳过):"
+        read -r SSH_KEY_RAW
+        SSH_KEY_RAW="$(normalize_ssh_key "$SSH_KEY_RAW")"
+        if [[ "$SSH_KEY_RAW" == "skip" || -z "$SSH_KEY_RAW" ]]; then
             SSH_KEY_IN=""
             break
         fi
-        if [[ ! "$SSH_KEY_IN" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]] ]]; then
-            echo "⚠️ 错误: 无法识别的 SSH 密钥格式！"
+        if ! validate_ssh_key "$SSH_KEY_RAW"; then
+            echo "错误: SSH 公钥格式无效，请检查是否完整复制。"
             continue
         fi
+        SSH_KEY_IN="$SSH_KEY_RAW"
         break
     done
 
-    # 针对已存在用户配置是否强制覆盖密钥
     if [[ -n "$SSH_KEY_IN" ]]; then
-        read -p "是否强制覆盖现有的 SSH 密钥 (选 n 则追加)？[y/N 默认: N]: " PROMPT_FORCE
+        read -r -p "是否强制覆盖现有的 SSH 密钥 (选 n 则去重追加)？[y/N 默认: N]: " PROMPT_FORCE
         if [[ "${PROMPT_FORCE:-N}" =~ ^[Yy]$ ]]; then
             FLAG_FORCE=true
         fi
     fi
-fi
-
-# ========================================
-# 2. 执行与部署逻辑 (交/非交互统一处理)
-# ========================================
-
-# 初始化非交互模式下存在的用户状态
-if [[ "$INTERACTIVE" == "false" ]]; then
-    if id "$USERNAME" &>/dev/null; then
+else
+    validate_username "$USERNAME"
+    if id "$USERNAME" >/dev/null 2>&1; then
         USER_EXISTS=true
         STATUS_PASSWORD="原有状态 (未修改)"
     else
         STATUS_PASSWORD="无密码"
     fi
+    if [[ -n "$SSH_KEY_IN" ]]; then
+        SSH_KEY_IN="$(normalize_ssh_key "$SSH_KEY_IN")"
+    fi
 fi
 
-# 创建用户与设置密码
+# ========================================
+# 2. 执行与部署逻辑
+# ========================================
+DEFAULT_SHELL="$(command -v bash || echo /bin/sh)"
+
 if [[ "$USER_EXISTS" == "false" ]]; then
-    CREATE_HOME_FLAG="-m"
-    [[ "$FLAG_NO_HOME" == "true" ]] && CREATE_HOME_FLAG="-M"
-    useradd "$CREATE_HOME_FLAG" -s /bin/bash "$USERNAME" || { echo "❌ 创建用户失败！" >&2; exit 1; }
+    if [[ "$FLAG_NO_HOME" == "true" ]]; then
+        useradd -M -s "$DEFAULT_SHELL" "$USERNAME"
+    else
+        useradd -m -s "$DEFAULT_SHELL" "$USERNAME"
+        HOME_CREATED_BY_SCRIPT=true
+    fi
 fi
 
 if [[ -n "$SET_PASSWORD" ]]; then
-    echo "$USERNAME:$SET_PASSWORD" | chpasswd || { echo "❌ 密码写入失败！" >&2; exit 1; }
-    STATUS_PASSWORD="已设置 (手工指定)"
+    printf '%s:%s\n' "$USERNAME" "$SET_PASSWORD" | chpasswd
+    STATUS_PASSWORD="已设置"
 fi
 
-# 家目录路径与状态探测 (多级 Fallback 机制)
-# 优先级1: awk 解析 passwd (高兼容性)
-USER_HOME=$(awk -F: -v user="$USERNAME" '$1 == user {print $6}' /etc/passwd 2>/dev/null || true)
-# 优先级2: getent (针对 LDAP/NIS 等网络账户)
+USER_GROUP="$(id -gn "$USERNAME")"
+USER_HOME="$(getent passwd "$USERNAME" 2>/dev/null | awk -F: '{print $6}' || true)"
 if [[ -z "$USER_HOME" ]]; then
-    USER_HOME=$(getent passwd "$USERNAME" 2>/dev/null | cut -d: -f6 || true)
+    USER_HOME="$(awk -F: -v user="$USERNAME" '$1 == user {print $6; exit}' /etc/passwd 2>/dev/null || true)"
 fi
-# 优先级3: 硬编码兜底
 if [[ -z "$USER_HOME" ]]; then
     USER_HOME="/home/$USERNAME"
-    echo "⚠️ 警告: 无法通过系统接口获取家目录，使用兜底路径 $USER_HOME" >&2
+    echo "警告: 无法通过系统接口获取家目录，使用兜底路径 $USER_HOME" >&2
 fi
 
+# 仅对本次新建的家目录调整权限，避免误改既有用户或系统特殊目录权限
 if [[ -d "$USER_HOME" ]]; then
     STATUS_HOME="已就绪"
-    chmod 750 "$USER_HOME" || { echo "⚠️ 警告: 修改 $USER_HOME 权限失败！" >&2; }
+    if [[ "$HOME_CREATED_BY_SCRIPT" == "true" && "$USER_HOME" != "/" ]]; then
+        chmod 750 "$USER_HOME"
+    fi
 else
-    STATUS_HOME="未创建/路径缺失"
+    STATUS_HOME="未创建"
 fi
 
-# 提权配置 (严格死锁拦截)
+# 提权配置（同时覆盖新用户与无密码的既有用户，防止 sudo 死锁）
 if [[ "$FLAG_ADMIN" == "true" ]]; then
-    # 拦截：新用户 + 无密码设定 + 未开 NOPASSWD = 死锁
-    if [[ "$USER_EXISTS" == "false" && -z "$SET_PASSWORD" && "$FLAG_NOPASSWD" == "false" ]]; then
-        echo "🚨 致命错误: 该用户无密码且未开启 NOPASSWD！提权会导致密码验证死锁。" >&2
-        echo "   -> 已主动中止管理员组添加操作。" >&2
+    if [[ "$FLAG_NOPASSWD" == "false" ]] && ! user_has_password "$USERNAME"; then
+        echo "错误: 用户 '$USERNAME' 当前无可用密码且未开启 NOPASSWD，提权会导致 sudo 密码验证死锁，已中止提权。" >&2
     else
-        # 兼容 sudo 或 wheel
-        if getent group sudo > /dev/null 2>&1; then
-            usermod -aG sudo "$USERNAME" || { echo "❌ usermod 失败" >&2; exit 1; }
+        if getent group sudo >/dev/null 2>&1; then
+            usermod -aG sudo "$USERNAME"
             STATUS_ADMIN="是 (sudo组)"
-        elif getent group wheel > /dev/null 2>&1; then
-            usermod -aG wheel "$USERNAME" || { echo "❌ usermod 失败" >&2; exit 1; }
+        elif getent group wheel >/dev/null 2>&1; then
+            usermod -aG wheel "$USERNAME"
             STATUS_ADMIN="是 (wheel组)"
         else
-            echo "⚠️ 警告: 系统中既无 sudo 也无 wheel 组。" >&2
+            echo "警告: 系统中既无 sudo 组也无 wheel 组，请确认是否已安装 sudo。" >&2
         fi
 
-        # 写入 sudoers
         if [[ "$FLAG_NOPASSWD" == "true" && "$STATUS_ADMIN" != "否" ]]; then
-            SUDOERS_FILE="/etc/sudoers.d/99-$USERNAME"
-            echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > "$SUDOERS_FILE" || { echo "❌ 写入 sudoers 失败" >&2; exit 1; }
-            chmod 0440 "$SUDOERS_FILE" || { echo "❌ 修改 sudoers 权限失败" >&2; exit 1; }
-            STATUS_NOPASSWD="是"
+            if [[ -d /etc/sudoers.d ]]; then
+                [[ -n "$TMP_DIR" ]] || TMP_DIR="$(mktemp -d)"
+                TMP_SUDOERS="${TMP_DIR}/99-${USERNAME}"
+                SUDOERS_FILE="/etc/sudoers.d/99-${USERNAME}"
+
+                printf '%s ALL=(ALL:ALL) NOPASSWD:ALL\n' "$USERNAME" > "$TMP_SUDOERS"
+                chmod 0440 "$TMP_SUDOERS"
+
+                if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$TMP_SUDOERS" >/dev/null 2>&1; then
+                    echo "错误: 生成的 sudoers 规则未通过 visudo 校验，已中止写入。" >&2
+                    exit 1
+                fi
+
+                install -m 0440 -o root -g root "$TMP_SUDOERS" "$SUDOERS_FILE"
+                STATUS_NOPASSWD="是"
+            else
+                echo "警告: 未检测到 /etc/sudoers.d 目录（可能未安装 sudo），跳过免密配置。" >&2
+            fi
         fi
     fi
 fi
 
 # SSH 密钥写入
 if [[ -n "$SSH_KEY_IN" ]]; then
-    if [[ "$SSH_KEY_IN" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]] ]]; then
+    if validate_ssh_key "$SSH_KEY_IN"; then
+        if [[ "$USER_HOME" == "/" || "$USER_HOME" == "/nonexistent" ]]; then
+            echo "错误: 用户家目录为 '$USER_HOME'，拒绝在其下创建 .ssh 目录。" >&2
+            exit 1
+        fi
+
+        # 若使用 -M 导致家目录不存在，先以正确属主和权限建好父目录，避免 SSH StrictModes 或权限拒绝
+        if [[ ! -d "$USER_HOME" ]]; then
+            install -d -m 750 -o "$USERNAME" -g "$USER_GROUP" "$USER_HOME"
+            STATUS_HOME="已创建 (仅 SSH 结构)"
+        fi
+
         SSH_DIR="${USER_HOME}/.ssh"
         AUTH_FILE="${SSH_DIR}/authorized_keys"
 
-        mkdir -p "$SSH_DIR" || { echo "❌ 目录创建失败" >&2; exit 1; }
-        chmod 700 "$SSH_DIR" || { echo "❌ 目录提权失败" >&2; exit 1; }
+        install -d -m 700 -o "$USERNAME" -g "$USER_GROUP" "$SSH_DIR"
 
         if [[ "$FLAG_FORCE" == "true" ]]; then
-            echo "$SSH_KEY_IN" > "$AUTH_FILE" || { echo "❌ 密钥覆盖失败" >&2; exit 1; }
+            printf '%s\n' "$SSH_KEY_IN" > "$AUTH_FILE"
             STATUS_SSH="已配置 (强制覆盖)"
         else
-            echo "$SSH_KEY_IN" >> "$AUTH_FILE" || { echo "❌ 密钥追加失败" >&2; exit 1; }
-            STATUS_SSH="已配置 (追加写入)"
+            touch "$AUTH_FILE"
+            if grep -Fqx "$SSH_KEY_IN" "$AUTH_FILE"; then
+                STATUS_SSH="已存在 (跳过重复写入)"
+            else
+                # 若原文件末尾缺少换行符，先补齐换行再追加
+                if [[ -s "$AUTH_FILE" && -n "$(tail -c1 "$AUTH_FILE")" ]]; then
+                    printf '\n' >> "$AUTH_FILE"
+                fi
+                printf '%s\n' "$SSH_KEY_IN" >> "$AUTH_FILE"
+                STATUS_SSH="已配置 (追加写入)"
+            fi
         fi
-        
-        chmod 600 "$AUTH_FILE" || { echo "❌ 密钥文件提权失败" >&2; exit 1; }
-        chown -R "$USERNAME":"$USERNAME" "$SSH_DIR" || { echo "❌ 属主修改失败" >&2; exit 1; }
+
+        chmod 600 "$AUTH_FILE"
+        chown -R "${USERNAME}:${USER_GROUP}" "$SSH_DIR"
+
+        # 兼容开启 SELinux 的发行版
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -RF "$SSH_DIR" >/dev/null 2>&1 || true
+        fi
     else
-        echo "⚠️ 警告: 传入的 SSH 密钥格式错误，已被丢弃。" >&2
+        echo "错误: 传入的 SSH 公钥格式无效，已拒绝写入。" >&2
+        exit 1
     fi
 fi
 
@@ -280,12 +386,12 @@ fi
 # 3. 部署总结
 # ========================================
 echo "========================================"
-echo "          🎉 部署总结 🎉          "
+echo "               部署总结                 "
 echo "========================================"
-echo -e "用户名:\t\t $USERNAME"
-echo -e "家目录状态:\t $STATUS_HOME ($USER_HOME)"
-echo -e "系统密码:\t $STATUS_PASSWORD"
-echo -e "管理员组:\t $STATUS_ADMIN"
-echo -e "免密 sudo:\t $STATUS_NOPASSWD"
-echo -e "SSH 密钥:\t $STATUS_SSH"
+printf '%-12s %s\n' "用户名:" "$USERNAME (主组: $USER_GROUP)"
+printf '%-12s %s\n' "家目录状态:" "$STATUS_HOME ($USER_HOME)"
+printf '%-12s %s\n' "系统密码:" "$STATUS_PASSWORD"
+printf '%-12s %s\n' "管理员组:" "$STATUS_ADMIN"
+printf '%-12s %s\n' "免密 sudo:" "$STATUS_NOPASSWD"
+printf '%-12s %s\n' "SSH 密钥:" "$STATUS_SSH"
 echo "========================================"
